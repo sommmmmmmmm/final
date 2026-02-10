@@ -1,0 +1,104 @@
+spring:
+  config:
+    import: optional:file:.env[.properties]
+  application:
+    name: labelable-common-backend
+
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:mariadb://localhost:3306/labelable}
+    username: ${SPRING_DATASOURCE_USERNAME:root}
+    password: ${SPRING_DATASOURCE_PASSWORD:labelable}
+    driver-class-name: org.mariadb.jdbc.Driver
+    hikari:
+      auto-commit: false
+      connection-timeout: 30000
+      idle-timeout: 600000
+      max-lifetime: 1800000
+      maximum-pool-size: 10
+
+  flyway:
+    enabled: true
+    baseline-on-migrate: true
+
+  jpa:
+    hibernate:
+      ddl-auto: ${SPRING_JPA_HIBERNATE_DDL_AUTO:none}
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.MariaDBDialect
+        format_sql: true
+        use_sql_comments: true
+    show-sql: ${SPRING_JPA_SHOW_SQL:true}
+    open-in-view: false
+
+  servlet:
+    multipart:
+      max-file-size: 50MB
+      max-request-size: 50MB
+      enabled: true
+
+server:
+  port: ${SERVER_PORT:8080}
+  error:
+    include-message: always
+    include-binding-errors: always
+
+springdoc:
+  api-docs:
+    path: /v3/api-docs
+  swagger-ui:
+    path: /swagger-ui.html
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,env,loggers
+      base-path: /actuator
+  endpoint:
+    health:
+      show-details: always
+
+jwt:
+  secret: ${JWT_SECRET:}
+  expiration: ${JWT_EXPIRATION:86400000}
+
+aws:
+  s3:
+    bucket: ${AWS_S3_BUCKET:}
+    region: ${AWS_S3_REGION:ap-northeast-2}
+    access-key: ${AWS_ACCESS_KEY:}
+    secret-key: ${AWS_SECRET_KEY:}
+
+file:
+  upload-dir: ${FILE_UPLOAD_DIR:./uploads}
+
+cors:
+  allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173,http://localhost:3000}
+
+fastapi:
+  base-url: ${FASTAPI_BASE_URL:http://localhost:8000}
+  diagnosis-url: ${FASTAPI_DIAGNOSIS_URL:${FASTAPI_BASE_URL:http://localhost:8000}}
+  report-url: ${FASTAPI_REPORT_URL:${FASTAPI_BASE_URL:http://localhost:8000}}
+  timeout: ${FASTAPI_TIMEOUT:60000}
+  connection-timeout: ${FASTAPI_CONNECTION_TIMEOUT:${FASTAPI_CONNECT_TIMEOUT:600000}}
+  read-timeout: ${FASTAPI_READ_TIMEOUT:600000}
+  shared-storage-path: ${FASTAPI_SHARED_STORAGE_PATH:/shared/uploads}
+  api-key: ${FASTAPI_API_KEY:}
+
+storage:
+  bucket: ${STORAGE_BUCKET:}
+  prefix: ${STORAGE_PREFIX:}
+  region: ${STORAGE_REGION:ap-northeast-2}
+  access-key: ${STORAGE_ACCESS_KEY:}
+  secret-key: ${STORAGE_SECRET_KEY:}
+
+logging:
+  level:
+    root: INFO
+    com.labelable: DEBUG
+    org.springframework.web.servlet.DispatcherServlet: INFO
+    org.springframework.web: INFO
+    org.springframework.security: INFO
+    org.hibernate.SQL: DEBUG
+    org.hibernate.type.descriptor.sql.BasicBinder: TRACE

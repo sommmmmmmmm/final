@@ -1,0 +1,322 @@
+openapi: 3.0.0
+info:
+  title: Admin Backend API
+  version: 1.0.0
+
+servers:
+  - url: https://api.example.com
+
+paths:
+  ###########################################################
+  # Country (국가)
+  ###########################################################
+  /admin/countries:
+    get:
+      summary: 국가 리스트 조회
+      tags: [Country]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Country"
+
+  /admin/countries/{countryId}/crawl:
+    post:
+      summary: 해당 국가 Tavily 검색 실행
+      tags: [Country, Tavily]
+      parameters:
+        - name: countryId
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        "200":
+          description: Tavily 검색 결과 저장 성공
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TavilySearchResponse"
+
+  ###########################################################
+  # Document (문서 - Tavily 결과 + S3 문서)
+  ###########################################################
+  /admin/countries/{countryId}/documents:
+    get:
+      summary: 국가별 문서 목록 조회 (Tavily + S3 + 매칭 결과)
+      tags: [Document]
+      parameters:
+        - name: countryId
+          in: path
+          schema: { type: integer }
+          required: true
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/DocumentWithMatch"
+
+  /admin/documents/{documentId}/upload:
+    post:
+      summary: 누락 문서 업로드 (S3 업로드)
+      tags: [Document]
+      parameters:
+        - name: documentId
+          in: path
+          schema: { type: integer }
+          required: true
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file:
+                  type: string
+                  format: binary
+      responses:
+        "200":
+          description: Upload success
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RegulationDocument"
+
+  ###########################################################
+  # KB (규정 KB 생성/조회)
+  ###########################################################
+  /admin/countries/{countryId}/kb/generate:
+    post:
+      summary: KB 생성 요청 (FastAPI 호출 → KB 저장)
+      tags: [KB]
+      parameters:
+        - name: countryId
+          in: path
+          schema: { type: integer }
+          required: true
+      responses:
+        "200":
+          description: KB 생성 완료
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/KBVersion"
+
+  /admin/countries/{countryId}/kb/latest:
+    get:
+      summary: 최신 KB 버전 조회
+      tags: [KB]
+      parameters:
+        - name: countryId
+          in: path
+          schema: { type: integer }
+          required: true
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/KBVersion"
+
+  ###########################################################
+  # FastAPI Wrapper (Backend → FastAPI 호출)
+  ###########################################################
+  /fastapi/tavily/search:
+    post:
+      summary: Tavily 검색 실행 (FastAPI)
+      tags: [FastAPI]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TavilySearchRequest"
+      responses:
+        "200":
+          description: Tavily 검색 결과
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TavilySearchResponse"
+
+  /fastapi/document/match:
+    post:
+      summary: LLM 기반 문서 매칭 (Tavily vs S3)
+      tags: [FastAPI]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DocumentMatchRequest"
+      responses:
+        "200":
+          description: 문서 매칭 결과
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DocumentMatchResponse"
+
+  /fastapi/kb/generate:
+    post:
+      summary: KB 생성 (임베딩/청킹/규칙 추출)
+      tags: [FastAPI]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/KBGenerateRequest"
+      responses:
+        "200":
+          description: KB 생성 결과
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/KBGenerateResponse"
+
+###########################################################
+# SCHEMAS
+###########################################################
+components:
+  schemas:
+    ###########################################################
+    # Country
+    ###########################################################
+    Country:
+      type: object
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        code: { type: string }
+        status: { type: string }
+
+    ###########################################################
+    # Tavily
+    ###########################################################
+    TavilySearchRequest:
+      type: object
+      properties:
+        country_code: { type: string }
+        max_results: { type: integer }
+
+    TavilyDocument:
+      type: object
+      properties:
+        id: { type: integer }
+        title: { type: string }
+        url: { type: string }
+        summary: { type: string }
+        confidence: { type: number }
+
+    TavilySearchResponse:
+      type: object
+      properties:
+        country_code: { type: string }
+        crawled_at: { type: string, format: date-time }
+        documents:
+          type: array
+          items:
+            $ref: "#/components/schemas/TavilyDocument"
+
+    ###########################################################
+    # S3 Regulation Document
+    ###########################################################
+    RegulationDocument:
+      type: object
+      properties:
+        id: { type: integer }
+        country_id: { type: integer }
+        tavily_doc_id: { type: integer, nullable: true }
+        file_name: { type: string }
+        s3_path: { type: string }
+        status: { type: string }
+        uploaded_at: { type: string, format: date-time, nullable: true }
+
+    ###########################################################
+    # Document Match (LLM 기반)
+    ###########################################################
+    DocumentMatchRequest:
+      type: object
+      properties:
+        tavily_docs:
+          type: array
+          items:
+            $ref: "#/components/schemas/TavilyDocument"
+        s3_docs:
+          type: array
+          items:
+            $ref: "#/components/schemas/RegulationDocument"
+
+    DocumentMatchItem:
+      type: object
+      properties:
+        tavily_doc_id: { type: integer }
+        s3_doc_id: { type: integer, nullable: true }
+        similarity: { type: number }
+        match_type:
+          type: string
+          enum: [exact, title_similar, content_similar, not_found]
+
+    DocumentMatchResponse:
+      type: object
+      properties:
+        matches:
+          type: array
+          items:
+            $ref: "#/components/schemas/DocumentMatchItem"
+
+    ###########################################################
+    # Document With Match (Admin UI용)
+    ###########################################################
+    DocumentWithMatch:
+      type: object
+      properties:
+        tavily:
+          $ref: "#/components/schemas/TavilyDocument"
+        s3:
+          $ref: "#/components/schemas/RegulationDocument"
+        match:
+          $ref: "#/components/schemas/DocumentMatchItem"
+
+    ###########################################################
+    # KB Generation
+    ###########################################################
+    KBGenerateRequest:
+      type: object
+      properties:
+        country_id: { type: integer }
+        documents:
+          type: array
+          items:
+            type: object
+            properties:
+              doc_id: { type: integer }
+              title: { type: string }
+              s3_path: { type: string }
+
+    KBGenerateResponse:
+      type: object
+      properties:
+        country_id: { type: integer }
+        version: { type: integer }
+        generated_at: { type: string, format: date-time }
+        kb_json: { type: object }
+
+    KBVersion:
+      type: object
+      properties:
+        id: { type: integer }
+        country_id: { type: integer }
+        version: { type: integer }
+        kb_json: { type: object }
+        created_at: { type: string, format: date-time }

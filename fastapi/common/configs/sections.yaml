@@ -1,0 +1,96 @@
+제품기본정보:
+  schema_version: v1
+  fields:
+    제품명: null
+    제품코드: null
+    브랜드명: null
+    배치번호: null
+    제조일자: null
+    유통기한: null
+    제품분류_대분류: null
+    제품분류_소분류: null
+    제조국가: null
+  field_hints:
+    제품명: ["제품명", "Product name", "제품명_국문", "제품명_영문"]
+    제품코드: ["제품코드", "내부제품코드", "모델명", "Product code"]
+    브랜드명: ["브랜드", "브랜드명", "상표"]
+    배치번호: ["배치번호", "LOT", "LOT번호"]
+    제조일자: ["제조일자", "제조일", "제조일자(YYYYMMDD)"]
+    유통기한: ["유통기한", "품질유지기한", "Expiry", "소비기한"]
+    제품분류_대분류: ["제품분류_대분류", "대분류", "Category major"]
+    제품분류_소분류: ["제품분류_소분류", "소분류", "Category minor"]
+    제조국가: ["제조국가", "원산지", "Country"]
+
+배합표:
+  schema_version: v1
+  fields:
+    기준배치량_kg: null
+    원료목록: null
+  field_hints:
+    기준배치량_kg: ["기준배치량_kg", "총배치량", "기준배치량"]
+    원료목록: ["원료목록", "배합표", "원재료명_목록", "원료코드_내부", "원료명_국문", "원료명_영문", "배합비율_퍼센트"]
+
+원료규격서:
+  schema_version: v1
+  fields:
+    원료규격_테이블: null
+  field_hints:
+    원료규격_테이블: ["원료규격서목록", "원료표준명_영문", "CAS_NO", "GMO", "Halal", "Kosher", "중금속"]
+
+일반분석:
+  schema_version: v1
+  fields:
+    pH: null
+    pH_1퍼센트용액: null
+    Brix: null
+  field_hints:
+    pH: ["pH"]
+    pH_1퍼센트용액: ["pH_1percent_solution", "1% 용액 pH", "희석 pH"]
+    Brix: ["Brix", "°Bx"]
+
+미생물:
+  schema_version: v1
+  fields:
+    총호기성생균수: null
+    대장균군: null
+    효모곰팡이: null
+  field_hints:
+    총호기성생균수: ["총호기성생균수", "TPC"]
+    대장균군: ["대장균군", "Coliform"]
+    효모곰팡이: ["효모곰팡이", "Yeast & Mold"]
+
+영양성분:
+  schema_version: v1
+  fields:
+    1회제공량: null
+    에너지_kj: null
+    에너지_kcal: null
+    지방_g: null
+    포화지방_g: null
+    탄수화물_g: null
+    당류_g: null
+    단백질_g: null
+    식염_g: null
+    나트륨_mg: null
+  field_hints:
+    1회제공량: ["1회제공량", "기준", "Serving size"]
+    에너지_kj: ["에너지_kJ", "에너지(kJ)"]
+    에너지_kcal: ["에너지_kcal", "열량", "kcal"]
+    지방_g: ["지방_g", "총지방"]
+    포화지방_g: ["포화지방_g", "Saturated fat"]
+    탄수화물_g: ["탄수화물_g", "Carbohydrate"]
+    당류_g: ["당류_g", "Sugars"]
+    단백질_g: ["단백질_g", "Protein"]
+    식염_g: ["식염_g", "Salt"]
+    나트륨_mg: ["나트륨_mg", "Sodium", "Na"]
+
+제품표기:
+  schema_version: v1
+  fields:
+    내용량값: null
+    내용량단위: null
+    내용량표기형식: null
+  field_hints:
+    내용량값: ["내용량값", "총용량", "Net content value"]
+    내용량단위: ["내용량단위", "mL", "g"]
+    내용량표기형식: ["내용량표기형식", "표기"]

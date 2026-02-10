@@ -1,0 +1,737 @@
+from __future__ import annotations
+
+import os
+import json
+import uuid
+import shutil
+from pathlib import Path
+from typing import List, Optional
+import boto3
+
+from fastapi import FastAPI, Body, UploadFile, File, Form, HTTPException
+from pydantic import BaseModel
+from dotenv import load_dotenv
+from openai import OpenAI
+from diagnosis_api.services.qdrant_client import QdrantRestClient
+from diagnosis_api.services.embeddings import get_embedding_service
+from settings import get_settings
+
+from .pipeline import (
+    extract_per_file,
+    check_consistency,
+    merge_canonical,
+    map_fields_with_llm,
+    apply_field_mapping,
+)
+from .structuring import load_section_schemas
+from . import reporting
+from . import consistency
+from .regulatory_fields_new import select_regulatory_fields
+
+load_dotenv()
+settings = get_settings()
+openai_api_key = settings.openai_api_key or os.getenv("OPENAI_API_KEY")
+client = OpenAI(api_key=openai_api_key)
+embedding_service = None
+try:
+    embedding_service = get_embedding_service(settings.bge_service_url, settings.bge_service_timeout)
+except Exception:
+    embedding_service = None
+qdrant_client = QdrantRestClient(url=settings.qdrant_url, timeout=30) if settings.qdrant_url else None
+
+app = FastAPI(title="Canonical Report API", version="1.0.0")
+
+
+@app.get("/health")
+def health() -> dict:
+    return {"status": "ok"}
+
+
+def gpt_json(prompt: str) -> str:
+    resp = client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=[
+            {"role": "system", "content": "You are a careful extraction assistant. Reply ONLY with valid JSON."},
+            {"role": "user", "content": prompt},
+        ],
+        response_format={"type": "json_object"},
+        temperature=0,
+    )
+    return resp.choices[0].message.content
+
+
+class ConsistencyRequest(BaseModel):
+    per_source_fields: dict = {}
+    field_source_provenance: Optional[dict] = None
+    schemas_path: str = "configs/sections.yaml"
+    tolerance: Optional[dict] = None
+    priority: Optional[List[str]] = None
+
+
+class RegulatoryFieldsRequest(BaseModel):
+    country_code: str
+    canonical_output: dict
+
+
+extract_example_response = {
+    "per_source_fields": {
+        "lemon_product_base.docx": {"제품명": "레몬탄산음료 베이스"},
+        "product_data.xlsx": {"제품명": "Lemon Sparkling Drink"},
+    },
+    "per_source_provenance": {
+        "lemon_product_base.docx": {"제품명": ["lemon_product_base.docx:paragraph_1"]},
+        "product_data.xlsx": {"제품명": ["product_data.xlsx:sheet_제품COA_기본정보"]},
+    },
+}
+
+consistency_example_response = {
+    "mapping": {"제품명": ["lemon_product_base.docx.제품명", "product_data.xlsx.제품명"]},
+    "consistency": {
+        "status": "INCONSISTENT",
+        "diffs": [
+            {
+                "field": "제품명",
+                "values": {
+                    "lemon_product_base.docx": "레몬탄산음료 베이스",
+                    "product_data.xlsx": "Lemon Sparkling Drink",
+                },
+                "unit_mismatch": False,
+                "suggested_value": "레몬탄산음료 베이스",
+                "rationale": "Chose majority/most frequent value across sources.",
+            }
+        ],
+    },
+}
+
+canonical_example_response = {
+    "mapping": {"제품명": ["lemon_product_base.docx.제품명", "product_data.xlsx.제품명"]},
+    "consistency": consistency_example_response["consistency"],
+    "canonical": {
+        "product_id": None,
+        "schema_version": "v1",
+        "fields": {
+            "제품명": "레몬탄산음료 베이스",
+            "배치번호": "L250101A-EU",
+            "제조일자": "2025-01-01",
+            "유통기한": "2026-01-01",
+        },
+        "provenance": {
+            "제품명": ["lemon_product_base.docx:paragraph_1"],
+            "배치번호": [
+                "product_data.xlsx:sheet_제품COA_기본정보",
+                "product_data.xlsx:sheet_제품규격서_기본정보",
+            ],
+            "제조일자": [
+                "product_data.xlsx:sheet_제품COA_기본정보",
+                "product_data.xlsx:sheet_제품규격서_기본정보",
+            ],
+            "유통기한": [
+                "product_data.xlsx:sheet_제품COA_기본정보",
+                "product_data.xlsx:sheet_제품규격서_기본정보",
+            ],
+        },
+        "resolution_policy": "best_effort",
+    },
+    "field_tags": {"제품명": ["일반 정보"]},
+    "pdf_report": "outputs/temp/report_20251209_ab12cd34.pdf",
+    "pdf_error": None,
+}
+
+regulatory_example_request = {
+    "country_code": "KR",
+    "canonical_output": {
+        "canonical": {
+            "fields": {
+                "제품명": "레몬탄산음료 베이스",
+                "배치번호": "L250101A-EU",
+                "유통기한": "2026-01-01",
+                "내용량단위": "mL",
+                "내용량값": 330,
+                "알레르기정보": ["대두"],
+            }
+        },
+        "field_tags": {"제품명": ["일반 정보"], "유통기한": ["표기·기한"], "알레르기정보": ["알레르겐"]},
+    },
+}
+
+regulatory_example_response = {
+    "country": "KR",
+    "required_fields": [
+        {"path": "제품명", "value": "레몬탄산음료 베이스", "tags": ["일반 정보"], "reason": "상품명 표시 의무"},
+        {"path": "배치번호", "value": "L250101A-EU", "tags": ["일반 정보"], "reason": "로트번호/추적성"},
+        {"path": "유통기한", "value": "2026-01-01", "tags": ["표기·기한"], "reason": "표시 의무"},
+        {"path": "알레르기정보", "value": ["대두"], "tags": ["알레르겐"], "reason": "알레르겐 표시"},
+    ],
+    "field_tags": {"제품명": ["일반 정보"], "유통기한": ["표기·기한"], "알레르기정보": ["알레르겐"]},
+    "source": "llm",
+}
+
+
+@app.post(
+    "/extract",
+    tags=["Canonical"],
+    responses={
+        200: {
+            "description": "per-source extraction result",
+            "content": {"application/json": {"example": extract_example_response}},
+        }
+    },
+)
+def api_extract(
+    files: List[UploadFile] = File(..., description="Upload PPTX/XLSX/DOCX/PDF/TXT/CSV files"),
+    schemas_path: str = Form("configs/sections.yaml"),
+):
+    temp_dir = Path(__file__).resolve().parent.parent.parent / "outputs" / "uploads"
+    batch_dir = temp_dir / uuid.uuid4().hex[:8]
+    batch_dir.mkdir(parents=True, exist_ok=True)
+    saved_paths = []
+    for f in files:
+        fname = f.filename or "upload"
+        dest = batch_dir / fname
+        with open(dest, "wb") as out:
+            shutil.copyfileobj(f.file, out)
+        saved_paths.append(str(dest))
+
+    try:
+        extracted = extract_per_file(
+            file_paths=saved_paths,
+            schemas_path=schemas_path,
+            tagging_llm=gpt_json,
+            extraction_llm=gpt_json,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {
+        "per_source_fields": extracted["per_source_fields"],
+        "field_source_provenance": _field_source_index(extracted["per_source_fields"]),
+    }
+
+
+@app.post(
+    "/consistency",
+    tags=["Canonical"],
+    responses={
+        200: {
+            "description": "field mapping and consistency diffs",
+            "content": {"application/json": {"example": consistency_example_response}},
+        }
+    },
+)
+def api_consistency(
+    req: ConsistencyRequest = Body(
+        ...,
+        example={
+            "per_source_fields": {
+                "lemon_product_base.docx": {"제품명": "레몬탄산음료 베이스"},
+                "product_data.xlsx": {"제품명": "Lemon Sparkling Drink"},
+            },
+            "per_source_provenance": {
+                "lemon_product_base.docx": {"제품명": ["lemon_product_base.docx:paragraph_1"]},
+                "product_data.xlsx": {"제품명": ["product_data.xlsx:sheet_제품COA_기본정보"]},
+            },
+            "schemas_path": "configs/sections.yaml",
+            "tolerance": {},
+            "priority": [],
+        },
+    ),
+):
+    schemas = load_section_schemas(req.schemas_path)
+    psf = req.per_source_fields or {}
+    psp = _resolve_provenance(req)
+
+    mapping_filtered, mapping_full = _compute_mapping(psf, schemas)
+    mapped_fields, mapped_prov = apply_field_mapping(psf, psp, mapping_full)
+    consistency = check_consistency(mapped_fields, tolerance=req.tolerance, priority=req.priority)
+    pref_order_diffs = _order_keys_by_field_order(_all_field_keys(psf), schemas)
+    consistency = _sort_diffs(consistency, pref_order_diffs)
+    pref_order_mapping = _order_keys_by_field_order(mapping_filtered.keys(), schemas)
+    mapping_filtered = _order_dict_by_pref(mapping_filtered, pref_order_mapping)
+    return {
+        "mapping": mapping_filtered,
+        "consistency": consistency.model_dump(),
+    }
+
+
+@app.post(
+    "/canonical",
+    tags=["Canonical"],
+    responses={
+        200: {
+            "description": "canonical record with tags and PDF path",
+            "content": {"application/json": {"example": canonical_example_response}},
+        }
+    },
+)
+def api_canonical(
+    req: ConsistencyRequest = Body(
+        ...,
+        example={
+            "per_source_fields": {
+                "lemon_product_base.docx": {"제품명": "레몬탄산음료 베이스"},
+                "product_data.xlsx": {"제품명": "Lemon Sparkling Drink"},
+            },
+            "per_source_provenance": {
+                "lemon_product_base.docx": {"제품명": ["lemon_product_base.docx:paragraph_1"]},
+                "product_data.xlsx": {"제품명": ["product_data.xlsx:sheet_제품COA_기본정보"]},
+            },
+            "schemas_path": "configs/sections.yaml",
+            "tolerance": {},
+            "priority": [],
+        },
+    ),
+):
+    schemas = load_section_schemas(req.schemas_path)
+    psf = req.per_source_fields or {}
+    psp = _resolve_provenance(req)
+
+    mapping_filtered, mapping_full = _compute_mapping(psf, schemas)
+    mapped_fields, mapped_prov = apply_field_mapping(psf, psp, mapping_full)
+    consistency = check_consistency(mapped_fields, tolerance=req.tolerance, priority=req.priority)
+
+    merged_records, merged_prov = _merge_records_with_prov(
+        psf,
+        psp,
+        mapped_fields,
+        mapped_prov,
+    )
+
+    canonical = merge_canonical(merged_records, provenance_map=merged_prov, tolerance=req.tolerance, priority=req.priority)
+    field_tags = _llm_tag_fields(canonical.fields, gpt_json)
+    final_provenance = req.field_source_provenance or _field_source_index(psf)
+
+    # Create a master key order and apply it consistently across all relevant fields
+    all_keys = set(canonical.fields.keys()) | set(mapping_filtered.keys()) | set(field_tags.keys()) | set(final_provenance.keys())
+    master_order = _preferred_field_order({k: None for k in all_keys}, schemas)
+
+    canonical.fields = _ordered_dict(canonical.fields, master_order)
+    consistency = _sort_diffs(consistency, master_order)
+    mapping_filtered = _order_dict_by_pref(mapping_filtered, master_order)
+    field_tags = _order_dict_by_pref(field_tags, master_order)
+    final_provenance = _ordered_dict(final_provenance, master_order)
+
+
+    pdf_path = None
+    pdf_error = None
+    s3_uri = None
+    try:
+        outputs_dir = Path(__file__).resolve().parent.parent.parent / "outputs" / "temp"
+        outputs_dir.mkdir(parents=True, exist_ok=True)
+        from datetime import datetime
+
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        pdf_path = outputs_dir / f"report_{stamp}_{uuid.uuid4().hex[:8]}.pdf"
+        reporting.render_pdf_report(consistency, canonical, str(pdf_path), field_tags)
+
+        s3_uri, upload_err = _upload_pdf_to_s3(str(pdf_path), stamp)
+        if upload_err:
+            pdf_error = upload_err
+        # remove local copy after upload attempt
+        try:
+            if pdf_path.exists():
+                pdf_path.unlink()
+        except Exception:
+            pass
+    except Exception as e:
+        pdf_path = None
+        pdf_error = str(e)
+
+    # Payload is now created from the already-sorted canonical object
+    canonical_payload = canonical.model_dump()
+    canonical_payload.pop("provenance", None)  # remove block-level provenance from canonical payload
+
+    return {
+        "mapping": mapping_filtered,
+        "consistency": consistency.model_dump(),
+        "canonical": canonical_payload,
+        "provenance": final_provenance,
+        "field_tags": field_tags,
+        "pdf_report": s3_uri or (str(pdf_path) if pdf_path else None),
+        "pdf_error": pdf_error,
+    }
+
+
+@app.post(
+    "/regulatory-fields",
+    tags=["Canonical"],
+    responses={
+        200: {
+            "description": "Country-specific required fields filtered for front-end use",
+            "content": {"application/json": {"example": regulatory_example_response}},
+        }
+    },
+)
+def api_regulatory_fields(
+    req: RegulatoryFieldsRequest = Body(
+        ...,
+        example=regulatory_example_request,
+        description="국가 코드와 canonical 파이프라인 결과(JSON)를 입력하면 필요한 필드만 반환",
+    ),
+):
+    if not isinstance(req.canonical_output, dict):
+        return {
+            "country": req.country_code.upper(),
+            "required_fields": [],
+            "field_tags": {},
+            "source": "invalid-input",
+            "error": "canonical_output must be an object",
+        }
+
+    if not settings.enable_llm or not openai_api_key:
+        return {
+            "country": req.country_code.upper(),
+            "required_fields": [],
+            "field_tags": req.canonical_output.get("field_tags", {}) if isinstance(req.canonical_output, dict) else {},
+            "source": "llm-disabled",
+            "error": "ENABLE_LLM/openai_api_key not configured",
+        }
+
+    return select_regulatory_fields(
+        country_code=req.country_code,
+        payload=req.canonical_output,
+        client=client,
+        model=settings.openai_llm_model,
+        use_llm=settings.enable_llm,
+        qdrant_client=qdrant_client,
+        embedding_service=embedding_service,
+        collection_name=settings.qdrant_collection,
+    )
+
+
+def _merge_records_with_prov(
+    psf: dict,
+    psp: dict,
+    mapped_fields: dict,
+    mapped_prov: dict,
+) -> tuple[dict, dict]:
+    merged = {}
+    merged_prov = {src: {k: v[:] for k, v in prov.items()} for src, prov in psp.items()}
+
+    for src, fields in psf.items():
+        merged[src] = fields.copy()
+
+    for src, fields in mapped_fields.items():
+        merged.setdefault(src, {}).update(fields)
+        if src in mapped_prov:
+            merged_prov.setdefault(src, {}).update(mapped_prov[src])
+
+    return merged, merged_prov
+
+
+def _llm_tag_fields(fields: dict, llm_fn) -> dict:
+    # Filter out only truly empty structures (None, [], {}).
+    # Keep dicts with keys even if values are None, so they can be tagged.
+    def _is_taggable(v):
+        if v is None:
+            return False
+        if isinstance(v, (list, dict)) and not v:
+            return False
+        return True
+
+    fields = {k: v for k, v in fields.items() if _is_taggable(v)}
+    if not fields:
+        return {}
+    allowed_tags = ["일반 정보", "영양·단위", "알레르겐", "첨가물·코드", "표기·기한", "원산지·공장"]
+    simple_fields = {k: v for k, v in fields.items() if not (isinstance(v, list) and all(isinstance(x, dict) for x in v))}
+    row_fields = {k: v for k, v in fields.items() if isinstance(v, list) and all(isinstance(x, dict) for x in v)}
+
+    tagged = {}
+
+    if simple_fields:
+        prompt = (
+            "You are an expert in food labeling regulations. Assign compliance tags to the following fields based on their names and values.\n\n"
+            "Allowed Tags & Definitions:\n"
+            "- '일반 정보': Product name, brand, certification, lot number, basic attributes.\n"
+            "- '영양·단위': Nutrition facts (energy, fat, sugar), pH, Brix, volume/weight units.\n"
+            "- '알레르겐': Allergen warnings (milk, soy, wheat, etc.).\n"
+            "- '첨가물·코드': Ingredients, additives, raw material codes, specifications.\n"
+            "- '표기·기한': Expiry dates, manufacturing dates, shelf life, label markings.\n"
+            "- '원산지·공장': Country of origin, manufacturer, factory location.\n\n"
+            "Instructions:\n"
+            "1. Analyze the semantic meaning of the field name and value.\n"
+            "2. Select the most appropriate tag(s) from the list above.\n"
+            "3. Return strictly a JSON object: {field: [tags...]}.\n"
+            "4. Even if the value is null or empty, infer the tag from the field name.\n"
+            "Fields:\n"
+            f"{json.dumps(simple_fields, ensure_ascii=False, indent=2)}"
+        )
+        try:
+            resp = llm_fn(prompt)
+            data = json.loads(resp)
+            if isinstance(data, dict):
+                for k, v in data.items():
+                    if isinstance(v, list):
+                        tags = [t for i, t in enumerate(v) if isinstance(t, str) and t in allowed_tags and t not in v[:i]]
+                        tagged[k] = tags
+        except Exception:
+            pass
+
+    for field, rows in row_fields.items():
+        prompt = (
+            "You are an expert in food labeling. Assign compliance tags to the following rows (representing ingredients, specs, or analysis results).\n\n"
+            "Allowed Tags & Definitions:\n"
+            "- '일반 정보': Product name, brand, basic info.\n"
+            "- '영양·단위': Nutrition facts, pH, Brix, chemical analysis.\n"
+            "- '알레르겐': Allergen info.\n"
+            "- '첨가물·코드': Ingredients, additives, raw material IDs.\n"
+            "- '표기·기한': Dates, markings.\n"
+            "- '원산지·공장': Origin, manufacturer.\n\n"
+            "Instructions:\n"
+            "1. Identify the row by its key/ID.\n"
+            "2. Assign tags based on the row content.\n"
+            "3. Return strictly a JSON object: {identifier: [tags...]}.\n"
+            "4. Even if the row content is minimal, infer tags from available keys/IDs.\n"
+            "Rows:\n"
+            f"{json.dumps(rows, ensure_ascii=False, indent=2)}"
+        )
+        row_tags = {}
+        try:
+            resp = llm_fn(prompt)
+            data = json.loads(resp)
+            if isinstance(data, dict):
+                for ident, tags in data.items():
+                    if isinstance(tags, list):
+                        clean = [t for i, t in enumerate(tags) if isinstance(t, str) and t in allowed_tags and t not in tags[:i]]
+                        row_tags[ident] = clean
+        except Exception:
+            for row in rows:
+                ident = (
+                    row.get("원료코드_내부")
+                    or row.get("CAS_NO")
+                    or row.get("id")
+                    or row.get("code")
+                    or str(row)
+                )
+                row_tags[ident] = _heuristic_tags(field, row, allowed_tags)
+        tagged[field] = row_tags
+
+    for k, v in fields.items():
+        if k not in tagged:
+            tagged[k] = _heuristic_tags(k, v, allowed_tags)
+
+    return tagged
+
+
+def _heuristic_tags(field: str, value, allowed_tags: list) -> list:
+    name = field.lower()
+    tags = []
+    if any(t in name for t in ["제품", "batch", "lot", "code", "brand", "name", "id", "정보"]):
+        tags.append("일반 정보")
+    if any(t in name for t in ["kcal", "kj", "nutri", "brix", "ph", "sugar", "fat", "carb", "protein", "나트륨", "에너지", "영양", "열량", "탄수화물", "지방", "단백질", "분석", "analysis", "시험", "test", "weight", "volume", "중량", "용량"]):
+        tags.append("영양·단위")
+    if any(t in name for t in ["allergen", "알레르", "allergy"]):
+        tags.append("알레르겐")
+    if any(t in name for t in ["ingredient", "additive", "규격", "배합", "raw", "material", "원료", "성분"]):
+        tags.append("첨가물·코드")
+    if any(t in name for t in ["기한", "표기", "expiry", "shelf", "유통", "date", "날짜", "일자", "label"]):
+        tags.append("표기·기한")
+    if any(t in name for t in ["원산지", "origin", "공장", "manufacturer", "country", "place", "국가", "장소"]):
+        tags.append("원산지·공장")
+    return [t for i, t in enumerate(tags) if t in allowed_tags and t not in tags[:i]]
+
+
+def _filter_mapping_multiple_sources(mapping: dict) -> dict:
+    filtered = {}
+    for canonical, aliases in mapping.items():
+        sources = set()
+        for alias in aliases:
+            if "." in alias:
+                src, _ = alias.split(".", 1)
+                sources.add(src)
+        if len(sources) >= 2:
+            filtered[canonical] = aliases
+    return filtered
+
+
+def _identity_mapping(per_source_fields: dict) -> dict:
+    """
+    Build identity mappings for fields that already share the same name across >=2 sources.
+    Returns {field: ["src.field", ...]}
+    """
+    field_sources = {}
+    for src, fields in per_source_fields.items():
+        for f in fields.keys():
+            field_sources.setdefault(f, []).append(src)
+    ident = {}
+    for f, srcs in field_sources.items():
+        if len(srcs) >= 2:
+            ident[f] = [f"{src}.{f}" for src in srcs]
+    return ident
+
+
+def _resolve_provenance(req: ConsistencyRequest) -> dict:
+    """
+    Prefer field_source_provenance (field -> [sources...]) and expand to per_source_provenance.
+    Handles sheet-qualified entries like 'file.xlsx:sheet_foo' by keeping the file as source id and full ref as provenance.
+    """
+    if req.field_source_provenance:
+        per_source = {}
+        for field, sources in req.field_source_provenance.items():
+            for src_entry in sources or []:
+                if ":" in src_entry:
+                    src, ref = src_entry.split(":", 1)
+                    ref_str = f"{src}:{ref}"
+                else:
+                    src, ref_str = src_entry, src_entry
+                per_source.setdefault(src, {}).setdefault(field, []).append(ref_str)
+        return per_source
+    return {}
+
+
+def _compute_mapping(psf: dict, schemas: dict):
+    mapping_full = map_fields_with_llm(psf, schemas, gpt_json)
+    # normalize alias separators (spaces -> dots)
+    for k, aliases in list(mapping_full.items()):
+        normalized = []
+        for alias in aliases:
+            normalized.append(alias.replace(" ", "."))
+        mapping_full[k] = normalized
+    identity_mapping = _identity_mapping(psf)
+    if identity_mapping:
+        for k, v in identity_mapping.items():
+            mapping_full.setdefault(k, []).extend(v)
+    # deduplicate aliases
+    mapping_full = {k: sorted(set(v)) for k, v in mapping_full.items()}
+    mapping_filtered = _filter_mapping_multiple_sources(mapping_full)
+    # ensure identity mappings with >=2 sources are always surfaced
+    for k, v in identity_mapping.items():
+        if len(v) >= 2:
+            mapping_filtered.setdefault(k, []).extend(v)
+    mapping_filtered = {k: sorted(set(v)) for k, v in mapping_filtered.items()}
+    if not mapping_filtered:
+        mapping_filtered = mapping_full or {k: v for k, v in identity_mapping.items() if len(v) >= 2}
+    return mapping_filtered, mapping_full
+
+
+def _upload_pdf_to_s3(local_path: str, stamp: str) -> tuple[Optional[str], Optional[str]]:
+    """
+    Upload a PDF to S3 if bucket/prefix are configured.
+    Returns (s3_uri, error_message).
+    """
+    bucket = os.getenv("S3_BUCKET")
+    prefix = os.getenv("S3_PREFIX")
+    region = os.getenv("S3_REGION")
+    if not bucket or not prefix or not region:
+        return None, "S3_BUCKET/S3_PREFIX/S3_REGION not set"
+    key = f"{prefix}report_{stamp}_{uuid.uuid4().hex[:8]}.pdf"
+    try:
+        session = boto3.session.Session(region_name=region)
+        s3 = session.client("s3")
+        with open(local_path, "rb") as fh:
+            s3.upload_fileobj(fh, bucket, key, ExtraArgs={"ContentType": "application/pdf"})
+        return f"s3://{bucket}/{key}", None
+    except Exception as e:
+        return None, str(e)
+
+
+def _field_source_index(per_source_fields: dict) -> dict:
+    """
+    Build a field-> [sources...] index using only top-level fields.
+    For xlsx-derived fields, include sheet info (use original key) so the sheet is visible in the provenance.
+    """
+    field_sources = {}
+    for src, fields in (per_source_fields or {}).items():
+        for field in fields.keys():
+            # if xlsx source and original field looked like a sheet, append field name
+            if src.lower().endswith(".xlsx"):
+                entry = f"{src}:sheet_{field}"
+            else:
+                entry = src
+            field_sources.setdefault(field, set()).add(entry)
+    return {k: sorted(v) for k, v in field_sources.items()}
+
+
+def _ordered_dict(data: dict, order: list[str]) -> dict:
+    """
+    Return a new dict with keys ordered by `order`, then remaining keys sorted.
+    """
+    ordered = {}
+    seen = set()
+    for k in order or []:
+        if k in data and k not in seen:
+            ordered[k] = data[k]
+            seen.add(k)
+    for k in sorted(data.keys()):
+        if k not in seen:
+            ordered[k] = data[k]
+    return ordered
+
+
+def _preferred_field_order(canonical_fields: dict, schemas: dict) -> list[str]:
+    """
+    Build preferred order for canonical.fields:
+    - Follow sections.yaml key order (section keys first, then their field keys).
+    - If a key is not present but contains a section name (e.g., 원료규격서목록 vs 원료규격서),
+      place that key in the section's slot.
+    - Append any remaining canonical keys sorted.
+    """
+    schema_keys = list(schemas.keys()) if schemas else []
+    child_keys = []
+    for sec in (schemas or {}).values():
+        child_keys.extend(list(sec.get("fields", {}).keys()))
+    order_candidates = schema_keys + child_keys
+    fields = set(canonical_fields.keys())
+    used = set()
+    ordered = []
+    for sk in order_candidates:
+        candidate = None
+        if sk in fields:
+            candidate = sk
+        else:
+            matches = [k for k in fields if sk in k]
+            if matches:
+                candidate = sorted(matches, key=len)[0]
+        if candidate and candidate not in used:
+            ordered.append(candidate)
+            used.add(candidate)
+    for k in sorted(fields):
+        if k not in used:
+            ordered.append(k)
+            used.add(k)
+    return ordered
+
+
+def _order_keys_by_field_order(keys: Iterable[str], schemas: dict) -> list[str]:
+    """Order keys using the flat field order from schemas, then remaining sorted."""
+    if schemas:
+        section_order = list(schemas.keys())
+        field_order = reporting.build_field_order_from_schemas(schemas)
+        base_order = section_order + field_order
+    else:
+        base_order = []
+    seen = set()
+    ordered = []
+    for k in base_order:
+        if k in keys and k not in seen:
+            ordered.append(k)
+            seen.add(k)
+    for k in sorted(keys):
+        if k not in seen:
+            ordered.append(k)
+            seen.add(k)
+    return ordered
+
+
+def _order_dict_by_pref(data: dict, pref: list[str]) -> dict:
+    """
+    Order a dict by preferred keys, then remaining sorted.
+    """
+    return _ordered_dict(data, pref)
+
+
+def _all_field_keys(per_source_fields: dict) -> set:
+    """Collect all top-level field keys across sources."""
+    keys = set()
+    for fields in (per_source_fields or {}).values():
+        keys.update(fields.keys())
+    return keys
+
+
+def _sort_diffs(consistency_obj, preferred_order: list[str]):
+    if not preferred_order or not getattr(consistency_obj, "diffs", None):
+        return consistency_obj
+    order_map = {f: i for i, f in enumerate(preferred_order)}
+    consistency_obj.diffs = sorted(
+        consistency_obj.diffs,
+        key=lambda d: (order_map.get(d.field, len(order_map)), d.field),
+    )
+    return consistency_obj
